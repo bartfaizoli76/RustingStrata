@@ -19,6 +19,10 @@ that noise), same top token in about 92 % of positions. The sample is small, so 
 - `gemmi_mm` / `gemm_f_mm`: llama.cpp-style tiled GEMMs (512 invocations, 4x4 per invocation, subgroup 8). Their summation
   order equals `gemmi_dp` / `gemm_f_dp`, so results are the same.
 - Subgroup sizes: the GEMMs use the smallest (8), the deltanet 16 (a SIMD32 kernel spills), `rms_norm` etc. 32.
+- Decode attention: `STRATA_VK_GQA1` is on by default (the one-head-per-workgroup `attn_decode` at every position). Above 2048
+  positions the engine otherwise switches to the GQA-shared kernel, which costs a constant ~12 ms per token on Arc (decode at
+  4096 / 8192 tokens of context: 24.6 tok/s vs 36.3 with the one-head kernel; 38.3 at 1024). Accuracy is the same within noise
+  (KL divergence against llama.cpp at 4096 context 0.0209 +- 0.0009 vs 0.0201 +- 0.0007).
 - `warp_sum` uses the native `subgroupAdd` (spec constant `FAST_SUM`): on Intel every `subgroupShuffleXor` compiles to an
   indirect register read (~12 instructions per half subgroup), and a CUDA-order butterfly is five of them at the end of
   every GEMV row. The float sum order then differs from CUDA's by a few ulp (decode +4%). Other vendors keep the butterfly.

@@ -215,6 +215,8 @@ struct Inner {
     rcp_d: bool,
     /// warp_sum uses the native subgroup add (spec constant FAST_SUM; default Intel, STRATA_VK_FAST_SUM overrides).
     fast_sum: bool,
+    /// Subgroups per row of a small float GEMV (STRATA_VK_GF_SPLIT).
+    gf_split: usize,
     /// deltanet: 4-float chunks of a state row per lane (4 by default; STRATA_VK_DELTA_NC overrides: fewer registers per lane).
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
@@ -627,6 +629,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = tune_flag("STRATA_VK_RCP_D", dev_props.vendor_id == 0x1002);
         let fast_sum = tune_flag("STRATA_VK_FAST_SUM", dev_props.vendor_id == 0x8086);
+        let gf_split = std::env::var("STRATA_VK_GF_SPLIT").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| matches!(v, 1 | 2 | 4 | 8)).unwrap_or(if dev_props.vendor_id == 0x8086 { 4 } else { 1 });
         let prefetch = tune_flag("STRATA_VK_PREFETCH", !gfx11 && !igpu);
         let gemv_wgs = std::env::var("STRATA_VK_GEMV_WGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if dev_props.vendor_id == 0x8086 { 128 } else { 0 });
         let mb_spins = std::env::var("STRATA_VK_MB_SPINS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0).unwrap_or(1 << 19);
@@ -638,7 +641,7 @@ impl Vk {
         let delta_sg = std::env::var("STRATA_VK_DELTA_SG").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 8 | 16 | 32) && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(n)).unwrap_or(if dev_props.vendor_id == 0x8086 && (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&16) { 16 } else { 32 });  // Intel Xe spills at SIMD32 (as llama.cpp's gated delta net scan notes)
         let delta_nc = std::env::var("STRATA_VK_DELTA_NC").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| matches!(n, 1 | 2 | 4)).unwrap_or(if dev_props.vendor_id == 0x8086 { 2 } else { 4 });  // Intel: 128 GRF per lane at SIMD32
         let gqa1 = tune_flag("STRATA_VK_GQA1", dev_props.vendor_id == 0x1002 && drv.driver_id != vk::DriverId::MESA_RADV) && std::env::var_os("STRATA_ATT_GQA_MIN").is_none();
-        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, fast_sum, fuse_down, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
+        let inner = Inner { _entry: entry, instance, pd, dev, queue, tq, qfs: [qf, tf.unwrap_or(qf)], csem, tsem, mem, budget, freed: Default::default(), margin: Default::default(), igpu, gf_split, fast_sum, fuse_down, wave64, rcp_d, delta_nc, mm, mm_sg, delta_sg, mb_spins, prefetch, gemv_wgs, fp64, gqa1, coop, dp_tile, coop_i8, dp4, amd_coherent, amd_plain, cr, llama: crate::cuda::llama_numerics() as u32, kv_k_mode, kv_v_mode, smem_limit, ts_period, stats, layout, st: Mutex::new(st) };
         let staging = inner.buffer(STAGING, HOST)?;
         let map = unsafe { inner.dev.map_memory(staging.1, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
         let mut st = inner.st();
@@ -1584,7 +1587,9 @@ impl Backend for Vk {
         if w.ty.float_x() {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
-            let spec = [&spec[..], &[32 * wpb as u32]].concat();
+            // Few rows: SPLIT subgroups share a row (gemv_f.comp), so the matrix fills more of the GPU. STRATA_VK_GF_SPLIT overrides (1 = off).
+            let split = if w.rows < 4096 { self.0.gf_split } else { 1 };
+            let spec = [&spec[..], &[32 * (wpb * split) as u32, split as u32]].concat();
             return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
         }
         let xq = if xq != 0 { xq } else {

@@ -1106,10 +1106,6 @@ impl Vk {
                     let n = GgmlType::from_u32(i).map_or(String::from("?"), |t| t.name().to_string());
                     Box::leak(format!("{name}:{n}").into_boxed_str())
                 }
-                ("moe_gemv_q", Some(18)) => "moe_gemv_q:IQ3_XXS",
-                ("moe_gemv_q", Some(11)) => "moe_gemv_q:Q3_K",
-                ("moe_down_combine", Some(18)) => "moe_down_combine:IQ3_XXS",
-                ("moe_down_combine", Some(11)) => "moe_down_combine:Q3_K",
                 _ => name,
             };
             // STRATA_VK_PROF: the matrix shape (rows x cols, read back from the push constants) tells slow shapes apart.

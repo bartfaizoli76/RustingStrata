@@ -906,8 +906,7 @@ impl Inner {
                         let us = |ticks: u64| ticks as f64 * self.ts_period as f64 / 1000.0;
                         // One line per flush: host wall clock (microseconds) when the results were read, and the GPU span of the flush.
                         let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros());
-                        let n_last = names.len() - 1;
-                        let _ = writeln!(o, "#flush\t{f}\t{wall}\t{:.2}\t{}", us(t[2 * n_last + 1].saturating_sub(t[0])), names.len());
+                        let _ = writeln!(o, "#flush\t{f}\t{wall}\t{:.2}\t{}", us(flush_span(&t, names.len())), names.len());
                         for (i, n) in names.iter().enumerate() {
                             let gap = if i > 0 { t[2 * i].saturating_sub(t[2 * i - 1]) } else { 0 };
                             let _ = writeln!(o, "{f}\t{i}\t{n}\t{:.2}\t{:.2}", us(t[2 * i + 1].saturating_sub(t[2 * i])), us(gap));
@@ -1138,7 +1137,7 @@ impl Vk {
                 ("gemv_q", Some(18)) => "gemv_q:IQ3_XXS",
                 ("moe_gemv_q", Some(i)) | ("moe_down_combine", Some(i)) => {
                     let n = GgmlType::from_u32(i).map_or(String::from("?"), |t| t.name().to_string());
-                    Box::leak(format!("{name}:{n}").into_boxed_str())
+                    intern_label(format!("{name}:{n}"))
                 }
                 _ => name,
             };
@@ -1147,21 +1146,21 @@ impl Vk {
             let label: &'static str = match name {
                 "gemv_q" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    Box::leak(format!("gemv_q{ty} {}x{}", rd(52), rd(60)).into_boxed_str())
+                    intern_label(format!("gemv_q{ty} {}x{}", rd(52), rd(60)))
                 }
-                "gemv_f" => Box::leak(format!("{label} {}x{}", rd(36), rd(32)).into_boxed_str()),
+                "gemv_f" => intern_label(format!("{label} {}x{}", rd(36), rd(32))),
                 "gemm_f_mm" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    Box::leak(format!("gemm_f_mm{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64).into_boxed_str())
+                    intern_label(format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64))
                 }
                 "gemmi_mm" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    Box::leak(format!("gemmi_mm{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64).into_boxed_str())
+                    intern_label(format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64))
                 }
                 _ => label,
             };
             // The dispatch size (workgroups of 256 invocations at most) shows how much of the GPU a call can fill.
-            let label: &'static str = Box::leak(format!("{label} g{}", groups[0] * groups[1] * groups[2]).into_boxed_str());
+            let label: &'static str = intern_label(format!("{label} g{}", groups[0] * groups[1] * groups[2]));
             unsafe { d.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, *qp, 2 * names.len() as u32 + 1) }; names.push(label); } } }
         Ok(())
     }
@@ -1304,6 +1303,24 @@ impl Vk {
         if self.0.coop_i8 != 0 && tiles != 0 { self.run(gks, &spec, grid, &args)?; }
         Ok(())
     }
+}
+
+/// GPU span of a flush in timestamp ticks: from the first dispatch's start to the last one's end. 0 for a flush with no dispatches.
+fn flush_span(t: &[u64], n: usize) -> u64 {
+    if n == 0 || t.len() < 2 * n { return 0 }
+    t[2 * n - 1].saturating_sub(t[0])
+}
+
+/// A profile label that lives for the rest of the process. The same label comes back for the same text, so a long run
+/// under STRATA_VK_PROF does not leak one string per dispatch.
+fn intern_label(label: String) -> &'static str {
+    static LABELS: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
+    let mut g = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(Default::default);
+    if let Some(&l) = set.get(label.as_str()) { return l }
+    let l: &'static str = Box::leak(label.into_boxed_str());
+    set.insert(l);
+    l
 }
 
 /// Elements per lane of the router top-k kernels (32 lanes): enough for `n` experts, 8 up to 256 (topk.glsl).
@@ -2163,3 +2180,22 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    #[test]
+    fn flush_span_of_no_dispatch_is_zero() {
+        assert_eq!(flush_span(&[], 0), 0);
+        assert_eq!(flush_span(&[5, 9], 0), 0);
+        assert_eq!(flush_span(&[3, 4, 7, 12], 2), 9);
+        assert_eq!(flush_span(&[3, 4], 2), 0);
+    }
+    #[test]
+    fn same_label_is_interned_once() {
+        let a = intern_label(format!("gemv_q:Q6_K g{}", 12));
+        let b = intern_label(format!("gemv_q:Q6_K g{}", 12));
+        assert!(std::ptr::eq(a, b));
+        assert_ne!(a, intern_label("other".to_string()));
+    }
+}

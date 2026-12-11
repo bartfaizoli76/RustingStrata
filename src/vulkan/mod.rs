@@ -520,7 +520,7 @@ impl Vk {
         let xmx = !wave64 && !coop && unsafe { instance.get_physical_device_properties(pd) }.vendor_id == 0x8086 && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (8, 8, 16) && c.scope == vk::ScopeKHR::SUBGROUP
             && c.a_type == vk::ComponentTypeKHR::FLOAT16 && c.b_type == vk::ComponentTypeKHR::FLOAT16 && c.c_type == vk::ComponentTypeKHR::FLOAT32
             && c.result_type == vk::ComponentTypeKHR::FLOAT32) && tune_flag("STRATA_VK_XMX", true);
-        let xmx_i8 = xmx && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (8, 8, 32) && c.scope == vk::ScopeKHR::SUBGROUP
+        let xmx_i8 = !wave64 && !coop && unsafe { instance.get_physical_device_properties(pd) }.vendor_id == 0x8086 && props.iter().any(|c| (c.m_size, c.n_size, c.k_size) == (8, 8, 32) && c.scope == vk::ScopeKHR::SUBGROUP
             && c.a_type == vk::ComponentTypeKHR::SINT8 && c.b_type == vk::ComponentTypeKHR::SINT8 && c.c_type == vk::ComponentTypeKHR::SINT32
             && c.result_type == vk::ComponentTypeKHR::SINT32) && tune_flag("STRATA_VK_XMX_I8", true);
         // Without int8 cooperative matrices the int8 GEMM (gemmi_dp) sums with dotPacked4x8EXT. A device without a
@@ -1162,18 +1162,13 @@ impl Vk {
                     intern_label(format!("gemv_q{ty} {}x{}", rd(52), rd(60)))
                 }
                 "gemv_f" => intern_label(format!("{label} {}x{}", rd(36), rd(32))),
-                "gemm_f_mm" => {
-                    let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    intern_label(format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64))
-                "gemv_f" => Box::leak(format!("{label} {}x{}", rd(36), rd(32)).into_boxed_str()),
                 "gemm_f_mm" | "gemm_f_xmx" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
-                    Box::leak(format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64).into_boxed_str())
+                    intern_label(format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(52), rd(56) * 64))
                 }
                 "gemmi_mm" | "gemmi_xmx" => {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     intern_label(format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64))
-                    Box::leak(format!("{name}{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64).into_boxed_str())
                 }
                 _ => label,
             };

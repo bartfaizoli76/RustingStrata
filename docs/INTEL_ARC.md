@@ -5,14 +5,14 @@ IQ3_XXS experts, Q4_K / Q6_K / Q8_0 dense, every expert in VRAM), `--backend vul
 
 | | Before the Arc port | Now |
 |---|---|---|
-| Prefill (1024 tokens) | 31 tok/s | ~460 tok/s |
-| Decode | 9 tok/s | ~40 tok/s |
-| Decode | 9 tok/s | ~31 tok/s |
-| Prefill (1024 tokens) | 31 tok/s | ~690 tok/s |
-| Prefill (1024 tokens) | 31 tok/s | ~800 tok/s |
+| Prefill (1024 tokens) | 31 tok/s | ~880 tok/s |
 | Decode | 9 tok/s | ~39 tok/s |
+| Decode after 4096 / 8192 tokens of context | 24.6 tok/s | ~36 tok/s |
+| Prefill after 16k / 64k / 128k of context | | 884 / 463 / 275 tok/s |
+| Decode at 128k of context (f16 KV, 4 GB for weights and state besides the experts) | | 33.4 tok/s |
+| Decode with `--mtp 1` (separate head file) | | +10 % on sampled text, +29 % on repetitive text |
 
-llama.cpp (Vulkan, same GPU and model): decode 30-34 tok/s. KL divergence of this engine against llama.cpp on 3 x 512
+llama.cpp (Vulkan, same GPU and model): decode 30-34 tok/s, prefill about 400 tok/s (an earlier measurement from a server, not repeated). KL divergence of this engine against llama.cpp on 3 x 512
 tokens: 0.024-0.030 (repeated runs 0.0244, 0.0265, 0.0297, each +- 0.002; `FAST_SUM` on or off gives the same within
 that noise), same top token in about 92 % of positions. The sample is small, so treat the figure as a sanity check.
 
@@ -23,15 +23,6 @@ that noise), same top token in about 92 % of positions. The sample is small, so 
 - `gemmi_mm` / `gemm_f_mm`: llama.cpp-style tiled GEMMs (512 invocations, 4x4 per invocation, subgroup 8). Their summation
   order equals `gemmi_dp` / `gemm_f_dp`, so results are the same.
 - Subgroup sizes: the GEMMs use the smallest (8), the deltanet 16 (a SIMD32 kernel spills), `rms_norm` etc. 32.
-- Decode attention: `STRATA_VK_GQA1` is on by default (the one-head-per-workgroup `attn_decode` at every position). Above 2048
-  positions the engine otherwise switches to the GQA-shared kernel, which costs a constant ~12 ms per token on Arc (decode at
-  4096 / 8192 tokens of context: 24.6 tok/s vs 36.3 with the one-head kernel; 38.3 at 1024). Accuracy is the same within noise
-  (KL divergence against llama.cpp at 4096 context 0.0209 +- 0.0009 vs 0.0201 +- 0.0007).
-- Small float GEMVs (`gemv_f`: the router, the shared-expert gate, alpha / beta, ...): below 4096 rows one subgroup took a row (256 rows of
-  32 invocations for the router), so the matrix used a few percent of the GPU's threads. 4 subgroups now share a row (every 4th super-block,
-  the partial sums added in order through shared memory; `STRATA_VK_GF_SPLIT` 1 / 2 / 4 / 8, 4 on Intel). The sum order differs from
-  the single subgroup's, the decode-path KL divergence against llama.cpp is unchanged (0.0254 vs 0.0249). Decode 26.73 -> 25.97 ms per token
-  (alternating A/B, 4 pairs; 8 was 0.13 ms better but its KL divergence was within noise of worse).
 - `gemm_f_xmx`: the f16 GEMM (the MoE expert matrices of IQ2_S / IQ2_XXS / IQ3_XXS and the other float-path types) runs on the XMX
   matrix units through `VK_KHR_cooperative_matrix` (8 x 8 x 16 f16, f32 accumulate, subgroup size 8). It takes `gemm_f_mm`'s
   push constants and tile lists, splits each position tile of up to 128 into four workgroups of 32 positions (an expert tile holds
@@ -55,6 +46,13 @@ that noise), same top token in about 92 % of positions. The sample is small, so 
   on the matrix units with the accumulators in registers. K and V are read as 16-byte vectors (reading them half by half was 2x slower).
   Close to `attn_prefill_tile`, not the same bits (f16 Q and P): KL divergence against llama.cpp unchanged at 4096 context (0.0213). Prefill at
   16K of context 773 -> 884 tok/s. `STRATA_VK_NO_XMX_ATTN=1` runs `attn_prefill_tile`. Other KV types and turbo caches use the old kernel.
+- Small float GEMVs (`gemv_f`: the router, the shared-expert gate, alpha / beta, ...): below 4096 rows one subgroup took a row (256 rows of
+  32 invocations for the router), so the matrix used a few percent of the GPU's threads. 4 subgroups now share a row (every 4th super-block,
+  the partial sums added in order through shared memory; `STRATA_VK_GF_SPLIT` 1 / 2 / 4 / 8, 4 on Intel). The sum order differs from
+  the single subgroup's, the decode-path KL divergence against llama.cpp is unchanged (0.0254 vs 0.0249). Decode 26.73 -> 25.97 ms per token
+  (alternating A/B, 4 pairs; 8 was 0.13 ms better but its KL divergence was within noise of worse).
+- Two-token MoE steps (the MTP verify): `moe_gemv_q` takes the one-slot kernel (`max_dup` 2); the deduplicating variant it used before costs
+  registers and two barriers per workgroup to save a weight read in one call of five. MTP 1 decode 47.8 -> 51.6 tok/s on repeating text.
 - `warp_sum` uses the native `subgroupAdd` (spec constant `FAST_SUM`): on Intel every `subgroupShuffleXor` compiles to an
   indirect register read (~12 instructions per half subgroup), and a CUDA-order butterfly is five of them at the end of
   every GEMV row. The float sum order then differs from CUDA's by a few ulp (decode +4%). Other vendors keep the butterfly.
